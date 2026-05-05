@@ -93,7 +93,7 @@ ARGB8888 has a pixel size of 4.
 
 
 Maximum GIF Size
-================
+****************
 
 By default, LVGL will accept GIF images up to 32768 × 32768 pixels.
 If you want to restrict GIFs maximum size to save memory on
