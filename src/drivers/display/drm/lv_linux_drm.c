@@ -7,6 +7,10 @@
  *      INCLUDES
  *********************/
 #include "lv_linux_drm.h"
+
+#include <stdlib.h>
+#include "../../../draw/sw/lv_draw_sw.h"
+
 #if LV_USE_LINUX_DRM && !LV_LINUX_DRM_USE_EGL
 
 #include <errno.h>
@@ -174,14 +178,11 @@ static void drm_dmabuf_set_active_buf(lv_event_t * event)
     act_buf = lv_display_get_buf_active(disp);
 
     if(drm_dev->act_buf == NULL) {
-
-        for(i = 0; i < BUFFER_CNT; i++) {
-            if(act_buf->unaligned_data == drm_dev->drm_bufs[i].map) {
-                drm_dev->act_buf = &drm_dev->drm_bufs[i];
-                LV_LOG_TRACE("Set active buffer idx: %d", i);
-                break;
-            }
-        }
+        /* Since LVGL uses decoupled malloc buffers, we simply pick the next DRM dumb buffer */
+        static int buf_idx = 0;
+        drm_dev->act_buf = &drm_dev->drm_bufs[buf_idx];
+        buf_idx = (buf_idx + 1) % BUFFER_CNT;
+        LV_LOG_TRACE("Set active buffer idx: %d", buf_idx);
 
 #if LV_USE_LINUX_DRM_GBM_BUFFERS
         struct dma_buf_sync sync_req;
@@ -227,14 +228,23 @@ lv_result_t lv_linux_drm_set_file(lv_display_t * disp, const char * file, int64_
 
     int32_t width = drm_dev->mmWidth;
 
-    size_t buf_size = LV_MIN(drm_dev->drm_bufs[1].size, drm_dev->drm_bufs[0].size);
-    uint32_t stride = drm_dev->drm_bufs[0].pitch;
-    /* Resolution must be set first because if the screen is smaller than the size passed
-     * to lv_display_create then the buffers aren't big enough for LV_DISPLAY_RENDER_MODE_DIRECT.
-     */
+    size_t buf_size = hor_res * ver_res * (LV_COLOR_DEPTH / 8);
+
+    /* Allocate standard memory buffers for LVGL. This decoupling ensures LVGL draws
+     * to a perfectly sized landscape buffer without stride constraints, and allows
+     * our flush callback to rotate it safely into the hardware DRM plane without 
+     * corrupting the cache of unchanged pixels. 
+     * Using stdlib malloc because lv_malloc has a strict 64KB limit by default. */
+    uint8_t * draw_buf_1 = (uint8_t *)malloc(buf_size);
+    if (!draw_buf_1) {
+        LV_LOG_ERROR("Failed to allocate LVGL draw buffer");
+        close(drm_dev->fd);
+        drm_dev->fd = -1;
+        return LV_RESULT_INVALID;
+    }
+
     lv_display_set_resolution(disp, hor_res, ver_res);
-    lv_display_set_buffers_with_stride(disp, drm_dev->drm_bufs[1].map, drm_dev->drm_bufs[0].map, buf_size,
-                                       stride, LV_DISPLAY_RENDER_MODE_DIRECT);
+    lv_display_set_buffers(disp, draw_buf_1, NULL, buf_size, LV_DISPLAY_RENDER_MODE_DIRECT);
 
 
     /* Set the handler that is called before a redraw occurs to set the active buffer/plane
@@ -1069,10 +1079,27 @@ static void drm_flush(lv_display_t * disp, const lv_area_t * area, uint8_t * px_
     if(!lv_display_flush_is_last(disp)) return;
 
     LV_UNUSED(area);
-    LV_UNUSED(px_map);
     drm_dev_t * drm_dev = lv_display_get_driver_data(disp);
 
     LV_ASSERT(drm_dev->act_buf != NULL);
+
+    lv_display_rotation_t rot = lv_display_get_rotation(disp);
+    lv_draw_buf_t * active_buf = lv_display_get_buf_active(disp);
+    uint8_t * full_map = active_buf->data;
+
+    if(rot != LV_DISPLAY_ROTATION_0) {
+        lv_color_format_t cf = lv_display_get_color_format(disp);
+        uint32_t src_stride = lv_draw_buf_width_to_stride(lv_display_get_horizontal_resolution(disp), cf);
+        uint32_t dest_stride = drm_dev->act_buf->pitch;
+        
+        lv_draw_sw_rotate(full_map, drm_dev->act_buf->map, 
+                          lv_display_get_horizontal_resolution(disp), 
+                          lv_display_get_vertical_resolution(disp), 
+                          src_stride, dest_stride, rot, cf);
+    } else {
+        size_t buf_size = drm_dev->width * drm_dev->height * (LV_COLOR_DEPTH / 8);
+        lv_memcpy(drm_dev->act_buf->map, full_map, buf_size);
+    }
 
     if(drm_dmabuf_set_plane(drm_dev, drm_dev->act_buf)) {
         LV_LOG_ERROR("Flush fail");
